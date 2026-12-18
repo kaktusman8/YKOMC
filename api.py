@@ -12,8 +12,46 @@ def connect_to_database():
     finally:
         conn.close()
 
+
+def calculate_ram_factor(
+    ram_type: str | None,
+    ram_gb: int | None,
+    ram_sticks: int | None,
+) -> tuple[float, list[str]]:
+    multiplier = 1.0
+    warnings: list[str] = []
+
+    if ram_type is not None:
+        normalized_type = ram_type.strip().upper()
+        if normalized_type not in {"DDR3", "DDR4", "DDR5"}:
+            warnings.append(f"Неизвестный тип ОЗУ: {ram_type}")
+        elif normalized_type == "DDR3":
+            multiplier *= 0.85
+            warnings.append("DDR3 может ограничивать пропускную способность в современных играх")
+
+    if ram_gb is not None:
+        if ram_gb <= 0:
+            warnings.append("Некорректный объем ОЗУ")
+        elif ram_gb < 8:
+            multiplier *= 0.65
+            warnings.append("Меньше 8 ГБ ОЗУ: вероятны сильные фризы и падение FPS")
+        elif ram_gb < 16:
+            multiplier *= 0.88
+            warnings.append("8-15 ГБ ОЗУ: возможен упор в память в тяжелых играх")
+
+    if ram_sticks is not None:
+        if ram_sticks <= 0:
+            warnings.append("Некорректное количество плашек ОЗУ")
+        elif ram_sticks == 1:
+            multiplier *= 0.88
+            warnings.append("Одна плашка ОЗУ (одноканальный режим): просадка по CPU")
+        elif ram_sticks > 4:
+            warnings.append("Более 4 плашек ОЗУ: проверьте совместимость с контроллером памяти")
+
+    return multiplier, warnings
+
 @app.get("/calculate")
-def get_calculate(cpu: str, gpu: str, game: str, resolution: str, preset: str):
+def get_calculate(cpu: str, gpu: str, game: str, resolution: str, preset: str, ram_type: str | None = None, ram_gb: int | None = None, ram_sticks: int | None = None,):
     with connect_to_database() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -99,10 +137,15 @@ def get_calculate(cpu: str, gpu: str, game: str, resolution: str, preset: str):
                         m *= group[-1][4]
             base_gpu_fps = base_gpu_fps * m
 
+    ram_multiplier, ram_warnings = calculate_ram_factor(ram_type, ram_gb, ram_sticks)
+    adjusted_cpu_fps = cpu_ceiling_raw * ram_multiplier
+    adjusted_gpu_fps = base_gpu_fps * min(1.0, ram_multiplier if (ram_gb is not None and ram_gb <8) else 1.0)
     
-    final_fps = floor(min(base_gpu_fps, cpu_ceiling_raw, fps_cap) + 0.5)
+    final_fps = floor(min(adjusted_gpu_fps, adjusted_cpu_fps, fps_cap) + 0.5)
     return {
-        "gpu_fps": floor(base_gpu_fps + 0.5), 
-        "cpu_fps": floor(cpu_ceiling_raw + 0.5), 
-        "final_fps": final_fps
+        "gpu_fps": floor(adjusted_gpu_fps + 0.5), 
+        "cpu_fps": floor(adjusted_cpu_fps + 0.5), 
+        "final_fps": final_fps,
+        "ram_multiplier": round(ram_multiplier, 3),
+        "ram_warnings": ram_warnings,
     }
