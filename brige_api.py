@@ -1,33 +1,19 @@
+import sqlite3
 import threading
 import time
 import httpx
 import uvicorn
 from pydantic import BaseModel
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QApplication,
-    QComboBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QStackedWidget,
-    QTableWidget,
-    QTableWidgetItem,
-    QVBoxLayout,
-    QWidget,
-)
-
-# Импортируем готовый FastAPI-сервер из api.py
-from api import app as api_app
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
+from api import app as api_app, connect_to_database, get_calculate
 
 API_HOST = "127.0.0.1"
 API_PORT = 8000
 API_URL = f"http://{API_HOST}:{API_PORT}"
 
+# _____________________________Расширение API под нужды клиента__________________________
 
-# ======================================== Заглушки API (без БД) ========================================
 
 class RecommendRequest(BaseModel):
     game: str
@@ -38,19 +24,80 @@ class RecommendRequest(BaseModel):
 
 @api_app.get("/games")
 def api_get_games():
-    return [
-        {"slug": "test-game-1", "name": "Cyberpunk 2077 (тест)"},
-        {"slug": "test-game-2", "name": "CS2 (тест)"},
-    ]
+    with connect_to_database() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                """
+                SELECT slug, name FROM games
+                WHERE slug NOT IN (SELECT game_slug FROM fps_game_availability_exclusions)
+                ORDER BY name COLLATE NOCASE
+                """
+            )
+        except sqlite3.OperationalError:
+            cur.execute("SELECT slug, name FROM games ORDER BY name COLLATE NOCASE")
+        rows = cur.fetchall()
+    return [{"slug": slug, "name": name} for slug, name in rows]
 
 
 @api_app.post("/recommend")
 def api_recommend(req: RecommendRequest):
+    with connect_to_database() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT gpu.name, gpu.slug, b.base_gpu_fps, g.fps_cap
+            FROM gpu_game_resolution_base AS b
+            JOIN games AS g ON b.game_id = g.id
+            JOIN gpus AS gpu ON b.gpu_id = gpu.id
+            JOIN resolutions AS r ON b.resolution_id = r.id
+            WHERE g.slug = ? AND r.key = ?
+            """,
+            (req.game, req.resolution),
+        )
+        gpu_rows = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT cp.name, cp.slug, c.cpu_ceiling_raw
+            FROM cpu_game_ceiling AS c
+            JOIN games AS g ON c.game_id = g.id
+            JOIN cpus AS cp ON c.cpu_id = cp.id
+            WHERE g.slug = ?
+            """,
+            (req.game,),
+        )
+        cpu_rows = cur.fetchall()
+
+    if not gpu_rows or not cpu_rows:
+        return {
+            "found": False,
+            "message": "Недостаточно данных в БД для выбранной игры или разрешения",
+        }
+
+    # Подбор минимально подходящих связок по целевому FPS с учётом пресета
+    preset_mult = {"medium": 1.15, "high": 1.0, "ultra": 0.8}.get(req.quality, 1.0)
+    target = req.fps / preset_mult
+
+    valid_gpus = [r for r in gpu_rows if (r[2] or 0) >= target]
+    valid_cpus = [r for r in cpu_rows if (r[2] or 0) >= req.fps]
+
+    best_gpu = min(valid_gpus, key=lambda r: r[2]) if valid_gpus else max(gpu_rows, key=lambda r: r[2] or 0)
+    best_cpu = min(valid_cpus, key=lambda r: r[2]) if valid_cpus else max(cpu_rows, key=lambda r: r[2] or 0)
+
+    calc = get_calculate(
+        cpu=best_cpu[1],
+        gpu=best_gpu[1],
+        game=req.game,
+        resolution=req.resolution,
+        preset=req.quality,
+    )
+
     return {
         "found": True,
-        "gpu": "RTX 4070 (тест)",
-        "cpu": "Ryzen 5 7600 (тест)",
-        "estimated_fps": req.fps,
+        "gpu": best_gpu[0],
+        "cpu": best_cpu[0],
+        "estimated_fps": calc["final_fps"],
     }
 
 
@@ -71,12 +118,25 @@ def start_api_in_background() -> threading.Thread:
     return thread
 
 
-# ======================================== Клиентские вызовы API ========================================
+# _____________________________Клиентские вызовы API_____________________________
 
-def fetch_games_via_api() -> list[tuple[str, str]]:
-    response = httpx.get(f"{API_URL}/games", timeout=5)
-    response.raise_for_status()
-    return [(item["slug"], item["name"]) for item in response.json()]
+
+def fetch_games_via_api() -> tuple[list[tuple[str, str]], str | None]:
+    try:
+        response = httpx.get(f"{API_URL}/games", timeout=5)
+        data = response.json()
+        if response.is_success:
+            return [(item["slug"], item["name"]) for item in data], None
+        msg = (
+            data.get("error", {}).get("message")
+            or data.get("detail")
+            or f"Ошибка сервера ({response.status_code})"
+        )
+        return [], str(msg)
+    except httpx.RequestError:
+        return [], "Сервер недоступен"
+    except Exception as exc:
+        return [], f"Ошибка чтения списка игр: {exc}"
 
 
 def fetch_recommendation_via_api(slug: str, fps: int, resolution: str, quality: str) -> dict:
@@ -96,11 +156,12 @@ def fetch_recommendation_via_api(slug: str, fps: int, resolution: str, quality: 
         return {"found": False, "message": "Сервер недоступен"}
 
 
-# ======================================== GUI PySide6 ========================================
+# _________________________________GUI PySide6__________________________________
+
 
 def run_gui() -> None:
     app = QApplication([])
-    all_games = fetch_games_via_api()
+    all_games, startup_error = fetch_games_via_api()
     selected_slug: str | None = None
 
     window_sg = QWidget()
@@ -191,10 +252,10 @@ def run_gui() -> None:
             table.setItem(row, 0, item)
         table.clearSelection()
 
-    def show_sg_error(msg: str) -> None:
+    def show_sg_error(msg: str, timeout_ms: int = 3000) -> None:
         error_sg.setText(msg)
         error_sg.setStyleSheet("color: red;")
-        QTimer.singleShot(3000, error_sg.clear)
+        QTimer.singleShot(timeout_ms, error_sg.clear)
 
     def show_dp_error(msg: str) -> None:
         error_dp.setText(msg)
@@ -261,6 +322,8 @@ def run_gui() -> None:
     exit_rc.clicked.connect(lambda: (pages.setCurrentWidget(window_dp), pages.setWindowTitle("Выбор пресетов")))
 
     fill_table(all_games)
+    if startup_error:
+        show_sg_error(startup_error, timeout_ms=8000)
     pages.show()
     app.exec()
 
