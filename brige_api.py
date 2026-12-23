@@ -1,6 +1,7 @@
 import sqlite3
 import threading
 import time
+from math import floor
 import httpx
 import uvicorn
 from pydantic import BaseModel
@@ -34,6 +35,9 @@ class RecommendRequest(BaseModel):
     fps: int
     resolution: str
     quality: str
+    ram_type: str | None = None
+    ram_gb: int | None = None
+    ram_sticks: int | None = None
 
 
 class CompareRequest(BaseModel):
@@ -41,6 +45,50 @@ class CompareRequest(BaseModel):
     resolution: str
     cpu: str | None = None
     gpu: str | None = None
+    ram_type: str | None = None
+    ram_gb: int | None = None
+    ram_sticks: int | None = None
+
+
+# _____________________________Расчёт влияния ОЗУ_____________________________
+
+
+def calculate_ram_factor(
+    ram_type: str | None,
+    ram_gb: int | None,
+    ram_sticks: int | None,
+) -> tuple[float, list[str]]:
+    multiplier = 1.0
+    warnings: list[str] = []
+
+    if ram_type:
+        norm = ram_type.strip().upper()
+        if norm not in {"DDR3", "DDR4", "DDR5"}:
+            warnings.append(f"Неизвестный тип ОЗУ: {ram_type}")
+        elif norm == "DDR3":
+            multiplier *= 0.85
+            warnings.append("DDR3 может ограничивать пропускную способность")
+
+    if ram_gb is not None:
+        if ram_gb <= 0:
+            warnings.append("Некорректный объём ОЗУ")
+        elif ram_gb < 8:
+            multiplier *= 0.65
+            warnings.append("Меньше 8 ГБ ОЗУ: возможны сильные фризы")
+        elif ram_gb < 16:
+            multiplier *= 0.88
+            warnings.append("8–15 ГБ ОЗУ: возможен упор в память")
+
+    if ram_sticks is not None:
+        if ram_sticks <= 0:
+            warnings.append("Некорректное количество плашек ОЗУ")
+        elif ram_sticks == 1:
+            multiplier *= 0.88
+            warnings.append("Одна плашка ОЗУ (одноканал): просадка по CPU")
+        elif ram_sticks > 4:
+            warnings.append("Более 4 плашек ОЗУ: проверьте совместимость")
+
+    return round(multiplier, 3), warnings
 
 
 # _____________________________Эндпоинты API_____________________________
@@ -133,30 +181,48 @@ def api_recommend(req: RecommendRequest):
         resolution=req.resolution,
         preset=req.quality,
     )
+    ram_mult, ram_warnings = calculate_ram_factor(req.ram_type, req.ram_gb, req.ram_sticks)
+    estimated_fps = floor(calc["final_fps"] * ram_mult + 0.5)
 
     return {
         "found": True,
         "gpu": best_gpu[0],
         "cpu": best_cpu[0],
-        "estimated_fps": calc["final_fps"],
+        "estimated_fps": estimated_fps,
+        "ram_multiplier": ram_mult,
+        "ram_warnings": ram_warnings,
     }
 
 
 @api_app.post("/compare")
 def api_compare(req: CompareRequest):
+    ram_mult, ram_warnings = calculate_ram_factor(req.ram_type, req.ram_gb, req.ram_sticks)
     results = []
+
     for game_slug in req.games:
         cpu_slug = req.cpu
         gpu_slug = req.gpu
+
         if not cpu_slug or not gpu_slug:
             rec = api_recommend(
-                RecommendRequest(game=game_slug, fps=60, resolution=req.resolution, quality="high")
+                RecommendRequest(
+                    game=game_slug,
+                    fps=60,
+                    resolution=req.resolution,
+                    quality="high",
+                )
             )
             if not rec.get("found"):
                 results.append(
-                    {"game": game_slug, "medium_fps": 0, "high_fps": 0, "error": rec.get("message", "Недоступно")}
+                    {
+                        "game": game_slug,
+                        "medium_fps": 0,
+                        "high_fps": 0,
+                        "error": rec.get("message", "Недоступно"),
+                    }
                 )
                 continue
+
             with connect_to_database() as conn:
                 cur = conn.cursor()
                 if not cpu_slug:
@@ -174,17 +240,26 @@ def api_compare(req: CompareRequest):
 
         med = get_calculate(cpu=cpu_slug, gpu=gpu_slug, game=game_slug, resolution=req.resolution, preset="medium")
         hi = get_calculate(cpu=cpu_slug, gpu=gpu_slug, game=game_slug, resolution=req.resolution, preset="high")
+
+        med_fps = floor(med["final_fps"] * ram_mult + 0.5)
+        hi_fps = floor(hi["final_fps"] * ram_mult + 0.5)
+
         results.append(
             {
                 "game": game_slug,
                 "cpu": cpu_slug,
                 "gpu": gpu_slug,
-                "medium_fps": med["final_fps"],
-                "high_fps": hi["final_fps"],
+                "medium_fps": med_fps,
+                "high_fps": hi_fps,
                 "error": None,
             }
         )
-    return {"results": results}
+
+    return {
+        "results": results,
+        "ram_multiplier": ram_mult,
+        "ram_warnings": ram_warnings,
+    }
 
 
 # _____________________________Фоновый запуск API_____________________________
@@ -223,8 +298,24 @@ def _safe_get_list(path: str) -> tuple[list[tuple[str, str]], str | None]:
         return [], f"Ошибка: {exc}"
 
 
-def fetch_compare_via_api(games: list[str], resolution: str, cpu: str | None, gpu: str | None) -> dict:
-    payload = {"games": games, "resolution": resolution, "cpu": cpu, "gpu": gpu}
+def fetch_compare_via_api(
+    games: list[str],
+    resolution: str,
+    cpu: str | None,
+    gpu: str | None,
+    ram_type: str | None,
+    ram_gb: int | None,
+    ram_sticks: int | None,
+) -> dict:
+    payload = {
+        "games": games,
+        "resolution": resolution,
+        "cpu": cpu,
+        "gpu": gpu,
+        "ram_type": ram_type,
+        "ram_gb": ram_gb,
+        "ram_sticks": ram_sticks,
+    }
     try:
         r = httpx.post(f"{API_URL}/compare", json=payload, timeout=10)
         data = r.json()
@@ -276,11 +367,12 @@ def run_gui() -> None:
     sg_btns.addWidget(cancel_sg)
     layout_sg.addLayout(sg_btns)
 
-    # --- Экран 2: Параметры, поиск CPU/GPU и применение ко всем играм ---
+    # --- Экран 2: Параметры, поиск CPU/GPU, ОЗУ и применение ко всем играм ---
     window_dp = QWidget()
     cpu_search = QLineEdit()
     cpu_search.setPlaceholderText("Поиск CPU...")
     cpu_combo = QComboBox()
+
     gpu_search = QLineEdit()
     gpu_search.setPlaceholderText("Поиск GPU...")
     gpu_combo = QComboBox()
@@ -294,8 +386,23 @@ def run_gui() -> None:
     ]:
         resolution_dp.addItem(label, key)
 
+    ram_type_dp = QComboBox()
+    ram_type_dp.addItem("Не указано", None)
+    for t in ("DDR3", "DDR4", "DDR5"):
+        ram_type_dp.addItem(t, t)
+
+    ram_gb_dp = QComboBox()
+    ram_gb_dp.addItem("Не указано", None)
+    for gb in (4, 8, 16, 32, 64):
+        ram_gb_dp.addItem(f"{gb} ГБ", gb)
+
+    ram_sticks_dp = QComboBox()
+    ram_sticks_dp.addItem("Не указано", None)
+    for sticks in (1, 2, 4):
+        ram_sticks_dp.addItem(f"{sticks} шт.", sticks)
+
     error_dp = QLabel()
-    button_compare = QPushButton("Сравнить High и Medium для всех игр")
+    button_compare = QPushButton("Применить ко всем играм и сравнить High / Medium")
     exit_dp = QPushButton("Отмена")
 
     layout_dp = QVBoxLayout(window_dp)
@@ -307,12 +414,29 @@ def run_gui() -> None:
     layout_dp.addWidget(gpu_combo)
     layout_dp.addWidget(QLabel("Разрешение:"))
     layout_dp.addWidget(resolution_dp)
+
+    ram_layout = QHBoxLayout()
+    ram_type_box = QVBoxLayout()
+    ram_type_box.addWidget(QLabel("Тип ОЗУ:"))
+    ram_type_box.addWidget(ram_type_dp)
+    ram_gb_box = QVBoxLayout()
+    ram_gb_box.addWidget(QLabel("Объём ОЗУ:"))
+    ram_gb_box.addWidget(ram_gb_dp)
+    ram_sticks_box = QVBoxLayout()
+    ram_sticks_box.addWidget(QLabel("Плашки:"))
+    ram_sticks_box.addWidget(ram_sticks_dp)
+    ram_layout.addLayout(ram_type_box)
+    ram_layout.addLayout(ram_gb_box)
+    ram_layout.addLayout(ram_sticks_box)
+    layout_dp.addLayout(ram_layout)
+
     layout_dp.addWidget(error_dp)
     layout_dp.addWidget(button_compare)
     layout_dp.addWidget(exit_dp)
 
     # --- Экран 3: Сравнение High / Medium ---
     window_rc = QWidget()
+    ram_summary_rc = QLabel()
     res_table = QTableWidget(0, 4)
     res_table.setHorizontalHeaderLabels(["Игра", "Medium FPS", "High FPS", "Статус"])
     res_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -321,11 +445,12 @@ def run_gui() -> None:
 
     layout_rc = QVBoxLayout(window_rc)
     layout_rc.addWidget(QLabel("Сравнение High и Medium по выбранным играм:"))
+    layout_rc.addWidget(ram_summary_rc)
     layout_rc.addWidget(res_table)
     layout_rc.addWidget(exit_rc)
 
     pages = QStackedWidget()
-    pages.resize(520, 420)
+    pages.resize(560, 480)
     pages.addWidget(window_sg)
     pages.addWidget(window_dp)
     pages.addWidget(window_rc)
@@ -384,6 +509,7 @@ def run_gui() -> None:
         if not selected_games:
             show_dp_error("Игры не выбраны")
             return
+
         request_counter += 1
         current_req = request_counter
         button_compare.setEnabled(False)
@@ -396,15 +522,26 @@ def run_gui() -> None:
             resolution_dp.currentData(),
             cpu_combo.currentData(),
             gpu_combo.currentData(),
+            ram_type_dp.currentData(),
+            ram_gb_dp.currentData(),
+            ram_sticks_dp.currentData(),
         )
         button_compare.setEnabled(True)
+
         if current_req != request_counter:
-            return  # защита от устаревшего ответа
+            return
 
         error_dp.clear()
         if data.get("error"):
             show_dp_error(data["error"])
             return
+
+        ram_mult = data.get("ram_multiplier", 1.0)
+        ram_warns = data.get("ram_warnings", [])
+        summary = f"Множитель ОЗУ: {ram_mult}"
+        if ram_warns:
+            summary += " | " + "; ".join(ram_warns)
+        ram_summary_rc.setText(summary)
 
         names_map = dict(selected_games)
         rows = data.get("results", [])
@@ -433,7 +570,9 @@ def run_gui() -> None:
     cancel_sg.clicked.connect(table.clearSelection)
     button_compare.clicked.connect(run_compare)
     exit_dp.clicked.connect(cancel_to_games)
-    exit_rc.clicked.connect(lambda: (pages.setCurrentWidget(window_dp), pages.setWindowTitle(f"Настройки ({len(selected_games)} игр)")))
+    exit_rc.clicked.connect(
+        lambda: (pages.setCurrentWidget(window_dp), pages.setWindowTitle(f"Настройки ({len(selected_games)} игр)"))
+    )
 
     fill_table(all_games)
     if startup_error:
